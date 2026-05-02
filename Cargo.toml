@@ -1,0 +1,25 @@
+[package]
+name = "overpass-rs"
+version = "0.1.0"
+edition = "2024"
+authors = ["Lionel Machire <lionel.machire@googlemail.com>"]
+description = "Async Rust client for the OpenStreetMap Overpass API. Run Overpass-QL queries, parse JSON responses, work with nodes, ways, and relations."
+documentation = "https://docs.rs/overpass-rs"
+repository = "https://github.com/Liohtml/overpass-rs"
+homepage = "https://github.com/Liohtml/overpass-rs"
+readme = "README.md"
+keywords = ["openstreetmap", "osm", "overpass", "geo", "client"]
+categories = ["api-bindings", "science::geo", "web-programming::http-client"]
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time", "macros"] }
+thiserror = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
