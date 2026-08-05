@@ -4,25 +4,22 @@
 [![docs.rs](https://docs.rs/overpass-rs/badge.svg)](https://docs.rs/overpass-rs)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Async Rust client for the [OpenStreetMap Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API). Query OSM by tag, geometry, area, name, etc., and get back typed Node/Way/Relation results — **no API key required**.
-
-## Why
-
-Overpass is *the* way to query OpenStreetMap by attributes. Mature clients exist for Python (`overpy`) and JavaScript, but Rust has been a gap. This crate fills it.
+Async Rust client for the [OpenStreetMap Overpass API](https://wiki.openstreetmap.org/wiki/Overpass_API). Query OSM by tag, geometry, area, name, etc., and get back typed results — **no API key required**.
 
 ## Features
 
-- 🌍 Run any [Overpass-QL](https://wiki.openstreetmap.org/wiki/Overpass_API/Overpass_QL) query, sync or async.
-- 🔁 Built-in fallback through the public Overpass mirrors (no `429`s).
-- 📍 Typed `Node`, `Way`, `Relation` enums with tags / geometry / member access.
-- ⚡ Powered by `reqwest` + `tokio`, no native deps required (pure rustls TLS).
-- 🪵 `tracing` integration for structured logging.
+- **Resilient element model** — typed `Node` / `Way` / `Relation` / `Area` / `Count`, plus an `Element::Unknown` catch-all so one unexpected element kind never fails the whole response. Covers every `out` mode: `ids`, `skel`, `tags`, `body`, `geom` (bounds + per-node geometry, including relation-member geometry), `center`, `meta` (timestamp/version/changeset/user/uid), and `count` (string counts parsed via typed accessors).
+- **Honest error handling** — Overpass reports query timeouts as a `remark` field on HTTP 200 and syntax errors as XHTML pages; both become typed errors. `Error::Runtime` preserves the partial payload, `Error::Syntax` carries every extracted parse-error line.
+- **Polite retry policy** — transient failures (transport errors, HTTP 429, 5xx, "server too busy" pages) are retried across the configured endpoints with exponential backoff + jitter under a global attempt budget. Permanent errors (400 syntax, runtime errors, bad JSON) are *never* retried — they would fail identically on every mirror.
+- **Server tooling** — `client.status()` returns a parsed `/api/status` (rate limit, free slots, seconds until a slot frees), and `client.kill_my_queries()` frees your slots after a client-side timeout.
+- **Injection-safe query building** — a small `QueryBuilder` for the common bbox/area + tag-filter shape; all keys/values are escaped. Raw QL strings stay first-class.
+- Powered by `reqwest` (rustls, no native TLS deps) and `tracing` for structured logs.
 
 ## Installation
 
 ```toml
 [dependencies]
-overpass-rs = "0.1"
+overpass-rs = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -48,23 +45,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("got {} cafes in Germany", response.elements.len());
 
     for el in response.elements.iter().take(5) {
-        println!("  {:?}: {:?}", el.kind(), el.tag("name"));
+        println!("  {}: {:?}", el.kind(), el.name());
     }
     Ok(())
 }
 ```
 
-## Helper for common queries
+## Typed query builder
 
 ```rust
-use overpass_rs::ql_country_tag_query;
+use overpass_rs::{OutMode, QueryBuilder, TagFilter};
 
-// Build "all cafes + bakeries in Germany"
-let q = ql_country_tag_query("DE", &[
-    ("amenity", "cafe"),
-    ("shop", "bakery"),
-]);
+let query = QueryBuilder::new()
+    .timeout(60)
+    .area_name("Berlin")
+    .node([TagFilter::eq("amenity", "cafe")])
+    .way([TagFilter::regex("highway", "^(primary|secondary)$")])
+    .out(OutMode::Center)
+    .build();
 ```
+
+Bounding boxes (`.bbox(south, west, north, east)`), area IDs (`.area_id(...)`, see `Area::id_for_relation`), `nwr` statements, `!=` / regex / existence filters and all `out` modes are supported. Anything fancier: write raw QL and pass it to `client.query(...)` — that is always first-class.
 
 ## Working with results
 
@@ -72,15 +73,12 @@ let q = ql_country_tag_query("DE", &[
 # use overpass_rs::Element;
 # fn process(el: &Element) {
 match el {
-    Element::Node { id, lat, lon, tags } => {
-        println!("Node {}: {:?},{:?}", id, lat, lon);
-    }
-    Element::Way { id, nodes, tags, .. } => {
-        println!("Way {} has {} nodes", id, nodes.len());
-    }
-    Element::Relation { id, members, tags } => {
-        println!("Relation {} has {} members", id, members.len());
-    }
+    Element::Node(n) => println!("Node {}: {:?},{:?}", n.id, n.lat, n.lon),
+    Element::Way(w) => println!("Way {} has {} nodes", w.id, w.nodes.len()),
+    Element::Relation(r) => println!("Relation {} has {} members", r.id, r.members.len()),
+    Element::Area(a) => println!("Area {}", a.id),
+    Element::Count(c) => println!("Count: {:?}", c.total()),
+    _ => println!("something newer than this crate"),
 }
 # }
 ```
@@ -89,32 +87,67 @@ Convenience accessors:
 
 ```rust
 # use overpass_rs::Element;
-# let el: Element = unimplemented!();
-let id   = el.id();
-let kind = el.kind();         // "node" | "way" | "relation"
-let tags = el.tags();         // &HashMap<String, String>
-let name = el.tag("name");    // Option<&str>
-let pos  = el.lat_lon();      // Option<(f64, f64)>  (only Node with geometry)
+# fn accessors(el: &Element) {
+let id     = el.id();          // Option<i64> (negative for derived elements)
+let kind   = el.kind();        // "node" | "way" | "relation" | "area" | "count" | ...
+let tags   = el.tags();        // &BTreeMap<String, String>
+let name   = el.name();        // Option<&str>
+let pos    = el.lat_lon();     // Option<(f64, f64)>   (nodes)
+let center = el.center();      // Option<Coord>        (nodes, or `out center`)
+let bounds = el.bounds();      // Option<Bounds>       (`out geom`)
+let meta   = el.meta();        // Option<&Meta>        (`out meta`)
+# }
 ```
 
-## Endpoint fallback
+And on the response: `response.nodes()`, `.ways()`, `.relations()`, `.areas()`, `.count()`, `.warning()` (non-fatal `runtime remark:` messages), and `response.osm3s` for data-currency timestamps.
 
-By default the client tries three public Overpass mirrors in order. You can override:
+## Error handling and retries
 
-```rust
+```rust,no_run
+# use overpass_rs::{Error, OverpassClient};
+# #[tokio::main]
+# async fn main() {
+# let client = OverpassClient::new();
+match client.query("[out:json];node(1);out;").await {
+    Ok(response) => println!("{} elements", response.elements.len()),
+    Err(Error::Syntax { messages }) => eprintln!("fix your QL: {messages:?}"),
+    Err(Error::Runtime { remark, partial }) => {
+        // query timed out / ran out of memory server-side (HTTP 200!)
+        eprintln!("{remark}; got {} partial elements", partial.elements.len());
+    }
+    Err(e) => eprintln!("transient failure after retries: {e}"),
+}
+# }
+```
+
+The client retries only what can succeed on retry: transport errors, HTTP 429, 5xx and busy pages — with exponential backoff, jitter, an honored `Retry-After`, and a global attempt budget (default 3) across all endpoints. Syntax errors and runtime errors fail fast without touching another mirror.
+
+## Configuration
+
+```rust,no_run
 # use overpass_rs::OverpassClient;
 # use std::time::Duration;
-let client = OverpassClient::new()
-    .endpoints(["https://my-private-overpass.example.com/api/interpreter"])
-    .timeout(Duration::from_secs(300));
+# fn main() -> overpass_rs::Result<()> {
+let client = OverpassClient::builder()
+    .endpoint("https://my-private-overpass.example.com/api/interpreter")
+    .timeout(Duration::from_secs(300))   // keep above your [timeout:n] + ~15 s
+    .max_attempts(5)
+    .user_agent("my-app/1.0 (contact@example.com)")
+    .build()?;
+# Ok(()) }
 ```
 
-If you run heavy production queries, please host your own Overpass instance. The public mirrors are donated infrastructure — be a good neighbour.
+You can also inject your own `reqwest::Client` (`.http_client(...)`) and tune the backoff (`.base_delay(...)`, `.max_delay(...)`). By default the client falls back through three public mirrors; note that mirrors differ in data staleness and rate rules — configure a single endpoint if data currency matters.
+
+## Be a good neighbour
+
+The public endpoints are donated community infrastructure. Stay well under ~10 000 queries and ~1 GB of downloads per day, set a `User-Agent` identifying *your application* with contact info, and self-host an Overpass instance for heavy production use. `client.status()` tells you your rate limit and free slots; `client.kill_my_queries()` frees abandoned slots after a client-side timeout.
 
 ## Examples
 
 ```bash
 cargo run --example cafes_in_berlin
+cargo run --example query_builder_center
 ```
 
 ## Resources
@@ -125,10 +158,10 @@ cargo run --example cafes_in_berlin
 
 ## Roadmap
 
+- `geo-types` / GeoJSON interop behind a feature flag
+- Optional blocking client
+- Pluggable query cache
 - Streaming response parsing (large dataset support)
-- Built-in `out geom` / `out skel` / `out body` mode helpers
-- XML output format support
-- Rate-limited client wrapper for self-hosted instances
 
 ## License
 
